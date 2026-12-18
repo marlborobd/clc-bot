@@ -474,8 +474,10 @@ async function afterResult(m) {
 // ───────────────────────── autocomplete ─────────────────────────
 async function onAuto(i) {
   const q = (i.options.getFocused() || '').toLowerCase();
-  const pool = i.commandName === 'sterge-echipa' ? Object.values(db().teams).filter((t) => t.status !== 'rejected') : teamsApproved();
-  await i.respond(pool.filter((t) => t.name.toLowerCase().includes(q)).slice(0, 25).map((t) => ({ name: teamLabel(t).slice(0, 100), value: t.id })));
+  const del = i.commandName === 'sterge-echipa';
+  const pool = del ? Object.values(db().teams) : teamsApproved();
+  const st = { pending: 'în așteptare', approved: 'aprobată', rejected: 'respinsă' };
+  await i.respond(pool.filter((t) => t.name.toLowerCase().includes(q)).slice(0, 25).map((t) => ({ name: (teamLabel(t) + (del ? ` · ${st[t.status] || t.status}` : '')).slice(0, 100), value: t.id })));
 }
 
 // ───────────────────────── butoane ─────────────────────────
