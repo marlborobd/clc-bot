@@ -1,0 +1,9 @@
+{
+  "name": "clc-bot",
+  "version": "1.0.0",
+  "description": "Bot Discord pentru Champions League Winter Cup (CLC)",
+  "main": "src/index.js",
+  "scripts": { "start": "node src/index.js", "test": "node src/logic.test.js" },
+  "engines": { "node": ">=18" },
+  "dependencies": { "discord.js": "^14.16.3" }
+}
