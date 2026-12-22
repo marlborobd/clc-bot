@@ -242,6 +242,8 @@ const commands = [
     .addIntegerOption((o) => o.setName('urna').setDescription('1-4').setRequired(true).setMinValue(1).setMaxValue(4)),
   new SlashCommandBuilder().setName('sterge-echipa').setDescription('Șterge o echipă, rolul și canalul ei (staff)')
     .addStringOption((o) => o.setName('echipa').setDescription('Echipa').setRequired(true).setAutocomplete(true)),
+  new SlashCommandBuilder().setName('stare-bot').setDescription('Verifică datele botului: echipe salvate, canale, salvare (staff)'),
+  new SlashCommandBuilder().setName('recupereaza-echipe').setDescription('Readuce în bot echipele care au rol și canal pe server, dar lipsesc din date (staff)'),
   new SlashCommandBuilder().setName('urne-auto').setDescription('Împarte aleator echipele în 4 urne (staff)'),
   new SlashCommandBuilder().setName('tragere').setDescription('Extrage meciurile fazei de ligă (staff)'),
   new SlashCommandBuilder().setName('program').setDescription('Setează orele fazei de ligă (staff)')
@@ -267,6 +269,31 @@ async function findTeamByUser(userId) {
   const p = db().players[userId];
   return p && p.teamId ? db().teams[p.teamId] : null;
 }
+// găsește echipa după ID (din listă) sau după numele/prescurtarea scrise de mână
+function findTeam(val) {
+  const v = String(val || '').trim();
+  if (!v) return null;
+  if (db().teams[v]) return db().teams[v];
+  const low = v.toLowerCase();
+  return Object.values(db().teams).find((t) => t.name.toLowerCase() === low || teamLabel(t).toLowerCase() === low || (t.tag || '').toLowerCase() === low) || null;
+}
+// canalele echipa-* din categoria ECHIPE care nu mai au echipă în datele botului
+function orphanChannels(guild) {
+  if (!guild) return [];
+  const used = new Set(Object.values(db().teams).map((t) => t.channelId).filter(Boolean));
+  return [...guild.channels.cache.values()].filter((c) => c.type === ChannelType.GuildText && c.name.startsWith('echipa-')
+    && c.parent && c.parent.name === 'ECHIPE' && !used.has(c.id));
+}
+// rolul echipei = rolul care are acces la canalul ei (nu @everyone, staff sau moderator)
+function teamRoleOf(guild, channel) {
+  const skip = new Set([guild.id, roleId('staff'), roleId('moderator'), roleId('arbitru')].filter(Boolean));
+  for (const ow of channel.permissionOverwrites.cache.values()) {
+    if (ow.type !== 0 || skip.has(ow.id) || !ow.allow.has(P.ViewChannel)) continue;
+    const r = guild.roles.cache.get(ow.id);
+    if (r) return r;
+  }
+  return null;
+}
 const canCoach = (t, userId) => t && (t.ownerId === userId || (t.coaches || []).includes(userId));
 
 async function onCommand(i) {
@@ -281,7 +308,9 @@ async function onCommand(i) {
   if (n === 'clasament') { await i.deferReply({ flags: EPH }); await refreshStandings(); return i.editReply(`Clasamentul este în <#${chId('clasament')}>.`); }
   if (n === 'echipe') {
     const t = teamsApproved();
-    const txt = t.map((x) => `• **${teamLabel(x)}** [${x.tag}] · ${rosterOf(x.id).length} jucători · urna ${x.pot || '-'}`).join('\n') || 'Nicio echipă aprobată încă.';
+    let txt = t.map((x) => `• **${teamLabel(x)}** [${x.tag}] · ${rosterOf(x.id).length} jucători · urna ${x.pot || '-'}`).join('\n') || 'Nicio echipă aprobată încă.';
+    const pend = Object.values(db().teams).filter((x) => x.status === 'pending');
+    if (pend.length) txt += `\n\n**În așteptarea aprobării (${pend.length})**\n` + pend.map((x) => `• ${teamLabel(x)} [${x.tag}]`).join('\n');
     return i.reply({ embeds: [emb(`Echipe (${t.length}/${db().settings.maxTeams})`, txt)], flags: EPH });
   }
   if (n === 'oferta') {
@@ -335,13 +364,25 @@ async function onCommand(i) {
     return i.editReply(`<@${u.id}> poate trimite oferte pentru ${t.name}.`);
   }
   // comenzi doar pentru staff / arbitri
-  if (['urna', 'urne-auto', 'tragere', 'program', 'eliminatorii', 'muta', 'sterge-echipa'].includes(n) && !isStaff(i.member)) return say(i, 'Comandă doar pentru staff.');
+  if (['urna', 'urne-auto', 'tragere', 'program', 'eliminatorii', 'muta', 'sterge-echipa', 'stare-bot', 'recupereaza-echipe'].includes(n) && !isStaff(i.member)) return say(i, 'Comandă doar pentru staff.');
   if (n === 'rezultat' && !isRef(i.member)) return say(i, 'Comandă doar pentru arbitri și staff.');
 
   if (n === 'sterge-echipa') {
     await i.deferReply({ flags: EPH });
-    const t = db().teams[i.options.getString('echipa')];
-    if (!t) return i.editReply('Echipă negăsită.');
+    const val = i.options.getString('echipa');
+    const t = findTeam(val);
+    if (!t) {
+      // echipă care are canal și rol pe server, dar nu mai e în datele botului
+      const low = String(val || '').trim().toLowerCase();
+      const ch = orphanChannels(guild).find((c) => `canal:${c.id}` === val || c.name === low || c.name === `echipa-${low}`);
+      if (!ch) return i.editReply('Echipă negăsită. Alege echipa din lista care apare când scrii comanda.');
+      const r = teamRoleOf(guild, ch);
+      const rn = r ? r.name : ch.name;
+      if (r) await r.delete('Ștearsă cu /sterge-echipa').catch(() => {});
+      await ch.delete('Ștearsă cu /sterge-echipa').catch(() => {});
+      log(`🗑️ Echipa ${rn} (doar rol și canal, fără date în bot) a fost ștearsă de <@${i.user.id}>.`);
+      return i.editReply(`Echipa **${rn}** a fost ștearsă (rol și canal). Nu mai avea date în bot.`);
+    }
     if (db().matches.some((m) => m.home === t.id || m.away === t.id)) return i.editReply('Echipa are meciuri în program; nu poate fi ștearsă după tragerea la sorți.');
     for (const [uid, p] of Object.entries(db().players)) {
       if (p.teamId !== t.id) continue;
@@ -358,8 +399,54 @@ async function onCommand(i) {
     log(`🗑️ Echipa ${name} a fost ștearsă de <@${i.user.id}>.`);
     return i.editReply(`Echipa **${name}** a fost ștearsă (rol, canal și date).`);
   }
+  if (n === 'stare-bot') {
+    await i.deferReply({ flags: EPH });
+    const fs = require('fs');
+    const all = Object.values(db().teams);
+    const by = (s) => all.filter((t) => t.status === s).length;
+    const file = store.file;
+    let saved = 'nu există încă';
+    try { saved = new Date(fs.statSync(file).mtimeMs).toLocaleString('ro-RO', { timeZone: 'Europe/Bucharest' }); } catch {}
+    const orph = orphanChannels(guild);
+    const lines = [
+      `Salvare: ${process.env.DATA_DIR ? `în volum (\`${process.env.DATA_DIR}\`)` : '⚠️ DATA_DIR lipsește, datele se pierd la fiecare redeploy'}`,
+      `Fișier date: \`${file}\` · ultima salvare: ${saved}`,
+      `Echipe în bot: ${all.length} (aprobate ${by('approved')}, în așteptare ${by('pending')}, respinse ${by('rejected')})`,
+      `Jucători liberi: ${Object.keys(db().free).length} · meciuri: ${db().matches.length}`,
+      `Canale de echipă fără date în bot: ${orph.length}${orph.length ? ' (' + orph.map((c) => '#' + c.name).join(', ') + ') · le poți readuce cu /recupereaza-echipe sau șterge cu /sterge-echipa' : ''}`,
+    ];
+    return i.editReply(lines.join('\n'));
+  }
+  if (n === 'recupereaza-echipe') {
+    await i.deferReply({ flags: EPH });
+    const orph = orphanChannels(guild);
+    if (!orph.length) return i.editReply('Nu e nimic de recuperat: toate canalele de echipă au datele lor în bot.');
+    await guild.members.fetch().catch(() => {});
+    const done = [], fail = [];
+    for (const ch of orph) {
+      const r = teamRoleOf(guild, ch);
+      if (!r) { fail.push('#' + ch.name); continue; }
+      const m = /^(.*) \((.*)\)$/.exec(r.name);
+      const name = (m ? m[1] : r.name).trim(), league = m ? m[2].trim() : '';
+      const tag = ch.name.slice('echipa-'.length).toUpperCase().slice(0, 4);
+      const members = [...r.members.values()];
+      const owner = members.find((x) => x.roles.cache.has(roleId('owner'))) || members[0];
+      const id = ++db().seq.team;
+      db().teams[id] = { id, name, tag, league, roblox: '', logo: '', ownerId: owner ? owner.id : null, status: 'approved', coaches: [], roleId: r.id, channelId: ch.id, recuperata: true };
+      for (const x of members) {
+        const pl = db().players[x.id] || (db().players[x.id] = {});
+        if (!pl.teamId) { pl.teamId = id; delete db().free[x.id]; }
+      }
+      done.push(`${teamLabel(db().teams[id])} [${tag}] · ${members.length} jucători`);
+    }
+    save();
+    await refreshStandings().catch(() => {});
+    if (done.length) log(`♻️ Echipe readuse în bot de <@${i.user.id}>: ${done.join('; ')}`);
+    return i.editReply((done.length ? `Echipe readuse (${done.length}):\n• ${done.join('\n• ')}` : 'Nicio echipă readusă.')
+      + (fail.length ? `\nFără rol de echipă găsit: ${fail.join(', ')}` : ''));
+  }
   if (n === 'urna') {
-    const t = db().teams[i.options.getString('echipa')];
+    const t = findTeam(i.options.getString('echipa'));
     if (!t) return say(i, 'Echipă negăsită.');
     t.pot = i.options.getInteger('urna'); save();
     return say(i, `${t.name} este în urna ${t.pot}.`);
@@ -473,11 +560,19 @@ async function afterResult(m) {
 
 // ───────────────────────── autocomplete ─────────────────────────
 async function onAuto(i) {
-  const q = (i.options.getFocused() || '').toLowerCase();
+  const q = String(i.options.getFocused() || '').toLowerCase();
   const del = i.commandName === 'sterge-echipa';
   const pool = del ? Object.values(db().teams) : teamsApproved();
   const st = { pending: 'în așteptare', approved: 'aprobată', rejected: 'respinsă' };
-  await i.respond(pool.filter((t) => t.name.toLowerCase().includes(q)).slice(0, 25).map((t) => ({ name: (teamLabel(t) + (del ? ` · ${st[t.status] || t.status}` : '')).slice(0, 100), value: t.id })));
+  // Discord cere ca valoarea să fie text pentru o opțiune de tip text (altfel lista apare goală)
+  const list = pool.filter((t) => teamLabel(t).toLowerCase().includes(q) || (t.tag || '').toLowerCase().includes(q))
+    .map((t) => ({ name: (teamLabel(t) + (del ? ` · ${st[t.status] || t.status}` : '')).slice(0, 100), value: String(t.id) }));
+  if (del) {
+    for (const c of orphanChannels(i.guild)) {
+      if (c.name.includes(q)) list.push({ name: `#${c.name} · doar rol și canal (fără date în bot)`.slice(0, 100), value: `canal:${c.id}` });
+    }
+  }
+  await i.respond(list.slice(0, 25)).catch((e) => console.error('autocomplete', e.message));
 }
 
 // ───────────────────────── butoane ─────────────────────────

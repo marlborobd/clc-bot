@@ -35,9 +35,11 @@ function load() {
   for (const k of Object.keys(d)) if (data[k] === undefined) data[k] = d[k];
   for (const k of Object.keys(d.settings)) if (data.settings[k] === undefined) data.settings[k] = d.settings[k];
   flush();
+  const n = Object.keys(data.teams).length;
+  console.log(`Date: ${FILE} · echipe salvate: ${n}${process.env.DATA_DIR ? '' : ' · ATENTIE: DATA_DIR lipseste, datele se pierd la redeploy'}`);
   return data;
 }
 process.on('SIGTERM', () => { flush(); process.exit(0); });
 process.on('SIGINT', () => { flush(); process.exit(0); });
 
-module.exports = { load, save, flush, get db() { return data; } };
+module.exports = { load, save, flush, file: FILE, get db() { return data; } };
